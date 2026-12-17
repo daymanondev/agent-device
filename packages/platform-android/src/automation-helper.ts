@@ -82,13 +82,14 @@ export async function runAndroidAutomationHelper(
 > {
   const { action } = request;
   const deviceKey = getAndroidSnapshotHelperSessionDeviceKey(device);
-  if (!(await getLiveAndroidSnapshotHelperSession(deviceKey))?.commands.has(action))
-    return undefined;
+  const session = await getLiveAndroidSnapshotHelperSession(deviceKey);
+  if (!session?.commands.has(action)) return undefined;
   const timeoutMs = action === 'input' ? admitInputTimeoutMs() : ACTION_POLICY[action].timeoutMs;
   const prepared = await prepareAndroidAutomationHelper(device);
   try {
     const headers = await runAndroidSnapshotHelperSessionTouchCommand({
       deviceKey,
+      session,
       action,
       helper: androidAutomationHelperIdentity(prepared.artifact),
       payloadBase64: encodeHelperPayload(request, timeoutMs),
@@ -119,7 +120,7 @@ export async function runAndroidAutomationHelper(
       !(error instanceof AppError && error.details?.dispatched === 'no')
     )
       throw error;
-    await stopAndroidSnapshotHelperSession(deviceKey);
+    await stopAndroidSnapshotHelperSession(deviceKey, { generation: session });
     emitDiagnostic({
       level: 'warn',
       phase: `android_helper_${action}_fallback`,

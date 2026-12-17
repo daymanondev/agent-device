@@ -23,6 +23,7 @@ import {
 import {
   acquireAndroidSnapshotHelperSession,
   getLiveAndroidSnapshotHelperSession,
+  isCurrentAndroidSnapshotHelperSession,
   recordAndroidSnapshotHelperReusedCapture,
   retireFailedAndroidSnapshotHelperSession,
   stopAndroidSnapshotHelperSession,
@@ -53,6 +54,7 @@ export async function captureFromAndroidSnapshotHelperSession(
       signal: options.signal,
       idleWait: options.idleWait,
       commands: session.commands,
+      stillCurrent: () => isCurrentAndroidSnapshotHelperSession(session),
     });
     session.capturedCount += 1;
     if (reused) recordAndroidSnapshotHelperReusedCapture(session.identity);
@@ -70,8 +72,7 @@ export async function captureFromAndroidSnapshotHelperSession(
     // has no cause of its own to report, and the retirement never waits for one.
     const instrumentation = session.processRecord.current();
     await retireFailedAndroidSnapshotHelperSession({
-      deviceKey,
-      identity: session.identity,
+      session,
       failedAfterMs: Date.now() - requestedAtMs,
       fallbackBudgetMs: resolveAndroidSnapshotHelperCaptureOptions(options).commandTimeoutMs,
       reusedSessionTimedOut: reused && isAndroidSnapshotHelperSessionRequestTimeout(error),
@@ -127,6 +128,11 @@ const SESSION_COMMAND_TOO_LARGE_REASON = 'android_snapshot_helper_session_comman
 
 type AndroidSnapshotHelperSessionTouchCommand = {
   deviceKey: string;
+  /**
+   * The generation the caller already chose. A command that was replaced since then is not sent
+   * to the replacement; the caller falls back as for any command that was never sent.
+   */
+  session?: AndroidSnapshotHelperSession;
   action: AndroidTouchHelperAction;
   helper: AndroidSnapshotHelperSessionHelperIdentity;
   payloadBase64?: string;
@@ -148,7 +154,7 @@ export async function runAndroidSnapshotHelperSessionTouchCommand(
     await retireUnreachedSession(session, outcome.error, Date.now() - sentAtMs, params);
     return undefined;
   }
-  const headers = await readSessionTouchAnswer(outcome, frame.requestId, params);
+  const headers = await readSessionTouchAnswer(session, outcome, frame.requestId, params);
   if (headers.ok !== 'true') throw sessionTouchFailure(headers, params.action);
   return headers;
 }
@@ -157,7 +163,8 @@ export async function runAndroidSnapshotHelperSessionTouchCommand(
 async function resolveSessionForTouchCommand(
   params: AndroidSnapshotHelperSessionTouchCommand,
 ): Promise<AndroidSnapshotHelperSession | undefined> {
-  const session = await getLiveAndroidSnapshotHelperSession(params.deviceKey);
+  if (params.session && !isCurrentAndroidSnapshotHelperSession(params.session)) return undefined;
+  const session = params.session ?? (await getLiveAndroidSnapshotHelperSession(params.deviceKey));
   if (!session || matchesSessionHelperIdentity(session.helper, params.helper)) return session;
   // A different helper binary was selected for this device (e.g. a provider-supplied artifact).
   // The live session belongs to the previous helper, so stop it and let the touch command run
@@ -171,7 +178,7 @@ async function resolveSessionForTouchCommand(
       requestedHelper: params.helper,
     },
   });
-  await stopAndroidSnapshotHelperSession(params.deviceKey);
+  await stopAndroidSnapshotHelperSession(params.deviceKey, { generation: session });
   return undefined;
 }
 
@@ -213,10 +220,12 @@ async function sendSessionTouchCommand(
       command,
       params.timeoutMs,
       params.signal,
+      () => isCurrentAndroidSnapshotHelperSession(session),
     );
   } catch (error) {
     // Cancelled mid-exchange: the helper may still be running the command, so it is not reused.
     await stopAndroidSnapshotHelperSession(params.deviceKey, {
+      generation: session,
       signal: params.signal,
       cause: error,
     });
@@ -238,8 +247,7 @@ async function retireUnreachedSession(
 ): Promise<void> {
   if (isAndroidSnapshotHelperSessionPeerUnverified(error)) {
     await retireFailedAndroidSnapshotHelperSession({
-      deviceKey: params.deviceKey,
-      identity: session.identity,
+      session,
       failedAfterMs,
       fallbackBudgetMs: params.timeoutMs,
       reusedSessionTimedOut: false,
@@ -248,7 +256,11 @@ async function retireUnreachedSession(
     });
     return;
   }
-  await stopAndroidSnapshotHelperSession(params.deviceKey, { signal: params.signal, cause: error });
+  await stopAndroidSnapshotHelperSession(params.deviceKey, {
+    generation: session,
+    signal: params.signal,
+    cause: error,
+  });
 }
 
 /**
@@ -257,6 +269,7 @@ async function retireUnreachedSession(
  * instead of replaying it.
  */
 async function readSessionTouchAnswer(
+  session: AndroidSnapshotHelperSession,
   outcome: Exclude<AndroidSnapshotHelperSessionSendOutcome, { kind: 'notSent' }>,
   requestId: string,
   params: AndroidSnapshotHelperSessionTouchCommand,
@@ -266,6 +279,7 @@ async function readSessionTouchAnswer(
     return parseAndroidSnapshotHelperSessionTouchResponse(outcome.response, requestId);
   } catch (error) {
     await stopAndroidSnapshotHelperSession(params.deviceKey, {
+      generation: session,
       signal: params.signal,
       cause: error,
     });
@@ -288,6 +302,7 @@ function sessionTouchFailure(
     : discloseHelperTouchDispatch(action, failure);
 }
 
+/** A session serves a command only when it runs exactly the build the command selected. */
 function matchesSessionHelperIdentity(
   session: AndroidSnapshotHelperSessionHelperIdentity,
   requested: AndroidSnapshotHelperSessionHelperIdentity,
@@ -295,12 +310,7 @@ function matchesSessionHelperIdentity(
   return (
     session.packageName === requested.packageName &&
     session.runner === requested.runner &&
-    matchesWhenBothDefined(session.helperVersion, requested.helperVersion) &&
-    matchesWhenBothDefined(session.helperVersionCode, requested.helperVersionCode) &&
-    matchesWhenBothDefined(session.sha256, requested.sha256)
+    session.helperVersionCode === requested.helperVersionCode &&
+    session.sha256 === requested.sha256
   );
-}
-
-function matchesWhenBothDefined<Value>(a: Value | undefined, b: Value | undefined): boolean {
-  return a === undefined || b === undefined || a === b;
 }
