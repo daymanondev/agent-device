@@ -19,9 +19,7 @@ export async function sampleAndroidFramePerf(
 ): Promise<AndroidFramePerfSample> {
   const adb = resolveAndroidAdbExecutor(device, options.adb);
   try {
-    const result = await runAdbShell(adb, ['dumpsys', 'gfxinfo', packageName, 'framestats'], {
-      timeoutMs: ANDROID_FRAME_PERF_TIMEOUT_MS,
-    });
+    const result = await readAndroidFrameStats(adb, packageName);
     const sample = parseAndroidFramePerfSample(
       result.stdout,
       packageName,
@@ -31,6 +29,21 @@ export async function sampleAndroidFramePerf(
     return sample;
   } catch (error) {
     throw annotateAndroidFramePerfSamplingError(packageName, error);
+  }
+}
+
+/** The read changes nothing on the device, so a stream the transport dropped runs once more. */
+async function readAndroidFrameStats(adb: AndroidAdbExecutor, packageName: string) {
+  const read = async () =>
+    await runAdbShell(adb, ['dumpsys', 'gfxinfo', packageName, 'framestats'], {
+      timeoutMs: ANDROID_FRAME_PERF_TIMEOUT_MS,
+    });
+  try {
+    return await read();
+  } catch (error) {
+    if (!(error instanceof AppError) || error.details?.adbFailure !== 'connection_dropped')
+      throw error;
+    return await read();
   }
 }
 
